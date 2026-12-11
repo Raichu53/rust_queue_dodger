@@ -128,6 +128,8 @@ def main():
           f"every {INTERVAL * 1000:.0f} ms, timeout {TIMEOUT * 1000:.0f} ms")
 
     last, since, n = None, time.monotonic(), 0
+    stamp, held = "", ""
+    line_open = False  # True while the cursor sits at the end of the live state line
     nxt = time.monotonic()
     try:
         while True:
@@ -135,13 +137,26 @@ def main():
             n += 1
             t = time.monotonic()
             if state != last:
-                held = f" (was {last} for {t - since:.1f}s)" if last else ""
-                print(f"{now()}  >>> {color(state)} {info}{held}", flush=True)
+                if last:
+                    held = f" (was {last} for {t - since:.1f}s)"
+                elif state == "DOWN":  # down on the very first check: likely a wrong port
+                    held = " (be sure you used the query port, not the game port)"
+                else:
+                    held = ""
+                stamp = now()
+                # finish the previous live line, start a new one left open for updates
+                print(f"{chr(10) if line_open else ''}{stamp}  >>> {color(state)} {info}{held}",
+                      end="", flush=True)
+                line_open = True
                 if state == "UP":
                     print("\a", end="", flush=True)  # terminal bell when it comes up
                 last, since = state, t
             elif a.verbose:
-                print(f"{now()}      {color(state)} {info}", flush=True)
+                print(f"{chr(10) if line_open else ''}{now()}      {color(state)} {info}", flush=True)
+                line_open = False
+            elif state == "UP":
+                # refresh ping/players/queue: rewrite the live line in place (\r = line start, ESC[K = clear)
+                print(f"\r\033[K{stamp}  >>> {color(state)} {info}{held}", end="", flush=True)
 
             nxt += INTERVAL
             sleep = nxt - time.monotonic()
