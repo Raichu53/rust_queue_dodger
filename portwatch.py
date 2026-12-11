@@ -6,8 +6,9 @@ import sys
 import time
 from datetime import datetime
 
-INTERVAL = 0.25  # seconds between checks
-TIMEOUT = 1.0    # seconds to wait for a reply
+INTERVAL = 0.5  # seconds between checks
+TIMEOUT = 0.4    # seconds to wait for a reply
+DOWN_AFTER = 3   # failed checks in a row before reporting DOWN
 A2S_INFO = b"\xFF\xFF\xFF\xFFTSource Engine Query\x00"
 
 COLORS = {"UP": "\033[92m", "DOWN": "\033[91m"}  # bright green / bright red
@@ -125,10 +126,12 @@ def main():
         p.error(f"cannot resolve '{a.host}': {e.strerror or e}")
 
     print(f"{now()}  watching {a.host} ({host}):{a.port} [a2s] "
-          f"every {INTERVAL * 1000:.0f} ms, timeout {TIMEOUT * 1000:.0f} ms")
+          f"every {INTERVAL * 1000:.0f} ms, timeout {TIMEOUT * 1000:.0f} ms, "
+          f"DOWN after {DOWN_AFTER} failed checks")
 
     last, since, n = None, time.monotonic(), 0
     stamp, held = "", ""
+    fails, first_fail = 0, 0.0
     line_open = False  # True while the cursor sits at the end of the live state line
     nxt = time.monotonic()
     try:
@@ -136,7 +139,21 @@ def main():
             state, info = check_a2s(host, a.port, TIMEOUT)
             n += 1
             t = time.monotonic()
-            if state != last:
+            if state == "DOWN":
+                fails += 1
+                if fails == 1:
+                    first_fail = t
+            else:
+                fails = 0
+
+            if 0 < fails < DOWN_AFTER:  # could be a lost packet: not DOWN yet
+                if a.verbose:
+                    print(f"{chr(10) if line_open else ''}{now()}      miss   {info} ({fails}/{DOWN_AFTER})",
+                          flush=True)
+                    line_open = False
+            elif state != last:
+                if state == "DOWN":
+                    t = first_fail  # count the outage from the first failed check
                 if last:
                     held = f" (was {last} for {t - since:.1f}s)"
                 elif state == "DOWN":  # down on the very first check: likely a wrong port
