@@ -1,18 +1,52 @@
 #!/usr/bin/env python3
 import argparse
+import os
 import socket
 import sys
 import time
 from datetime import datetime
 
 INTERVAL = 0.25  # seconds between checks
-TIMEOUT = 0.2    # seconds to wait for a reply
+TIMEOUT = 1.0    # seconds to wait for a reply
 A2S_INFO = b"\xFF\xFF\xFF\xFFTSource Engine Query\x00"
+
+COLORS = {"UP": "\033[92m", "DOWN": "\033[91m"}  # bright green / bright red
+RESET = "\033[0m"
+
+
+def color(state):
+    """Pad state to 6 chars and wrap it in its ANSI color."""
+    return f"{COLORS.get(state, '')}{state:6}{RESET}"
 
 
 def _cstr(buf, i):
     end = buf.index(b"\x00", i)
     return buf[i:end].decode("utf-8", "replace"), end + 1
+
+
+def parse_keywords(data, i):
+    """Read the optional extra-data block at offset i; return numeric keyword tags
+    such as {'cp': 162, 'mp': 200, 'qp': 15}. Empty dict if there are none."""
+    if i >= len(data):
+        return {}
+    edf = data[i]
+    i += 1
+    if edf & 0x80:
+        i += 2                    # game port
+    if edf & 0x10:
+        i += 8                    # server steam id
+    if edf & 0x40:
+        i += 2                    # spectator port
+        _, i = _cstr(data, i)     # spectator name
+    if not edf & 0x20:
+        return {}
+    keywords, _ = _cstr(data, i)
+    tags = {}
+    for kw in keywords.split(","):
+        for key in ("cp", "mp", "qp"):
+            if kw.startswith(key) and kw[len(key):].isdigit():
+                tags[key] = int(kw[len(key):])
+    return tags
 
 
 def check_a2s(host, port, timeout):
@@ -37,7 +71,14 @@ def check_a2s(host, port, timeout):
                 _, i = _cstr(data, i)  # game
                 i += 2                 # app id
                 players, maxp = data[i], data[i + 1]
-                return "UP", f"{ms} | {name} | {map_} | {players}/{maxp}"
+                i += 7                 # players, max, bots, type, env, visibility, vac
+                _, i = _cstr(data, i)  # version
+                tags = parse_keywords(data, i)
+                # Rust's byte fields are unreliable: prefer cp/mp/qp keyword tags
+                players = tags.get("cp", players)
+                maxp = tags.get("mp", maxp)
+                queue = f", queue {tags['qp']}" if "qp" in tags else ""
+                return "UP", f"{ms} | {name} | {map_} | {players}/{maxp}{queue}"
             except (ValueError, IndexError):
                 return "UP", f"{ms} | (unparsed info reply)"
         return "UP", f"{ms} | reply type 0x{data[4]:02X}" if len(data) > 4 else ms
@@ -76,6 +117,7 @@ def main():
     p.add_argument("-v", "--verbose", action="store_true", help="print every check")
     a = p.parse_args()
     a.host, a.port = a.target
+    os.system("")  # turns on ANSI color codes in the Windows console (cmd)
 
     try:
         host = socket.gethostbyname(a.host)  # IP stays as-is; name resolved once, not every 250 ms
@@ -94,12 +136,12 @@ def main():
             t = time.monotonic()
             if state != last:
                 held = f" (was {last} for {t - since:.1f}s)" if last else ""
-                print(f"{now()}  >>> {state:6} {info}{held}", flush=True)
+                print(f"{now()}  >>> {color(state)} {info}{held}", flush=True)
                 if state == "UP":
                     print("\a", end="", flush=True)  # terminal bell when it comes up
                 last, since = state, t
             elif a.verbose:
-                print(f"{now()}      {state:6} {info}", flush=True)
+                print(f"{now()}      {color(state)} {info}", flush=True)
 
             nxt += INTERVAL
             sleep = nxt - time.monotonic()
