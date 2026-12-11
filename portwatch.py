@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+import argparse
+import socket
+import sys
+import time
+from datetime import datetime
+
+INTERVAL = 0.25  # seconds between checks
+TIMEOUT = 0.2    # seconds to wait for a reply
+A2S_INFO = b"\xFF\xFF\xFF\xFFTSource Engine Query\x00"
+
+
+def _cstr(buf, i):
+    end = buf.index(b"\x00", i)
+    return buf[i:end].decode("utf-8", "replace"), end + 1
+
+
+def check_a2s(host, port, timeout):
+    t0 = time.perf_counter()
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.settimeout(timeout)
+    try:
+        s.connect((host, port))
+        s.send(A2S_INFO)
+        data = s.recv(4096)
+        # Newer servers answer with a challenge (0x41) first: resend with it appended
+        if len(data) >= 9 and data[4] == 0x41:
+            s.send(A2S_INFO + data[5:9])
+            data = s.recv(4096)
+        ms = f"{(time.perf_counter() - t0) * 1000:.1f} ms"
+        if len(data) > 6 and data[4] == 0x49:  # 'I' = A2S_INFO reply
+            try:
+                i = 6
+                name, i = _cstr(data, i)
+                map_, i = _cstr(data, i)
+                _, i = _cstr(data, i)  # folder
+                _, i = _cstr(data, i)  # game
+                i += 2                 # app id
+                players, maxp = data[i], data[i + 1]
+                return "UP", f"{ms} | {name} | {map_} | {players}/{maxp}"
+            except (ValueError, IndexError):
+                return "UP", f"{ms} | (unparsed info reply)"
+        return "UP", f"{ms} | reply type 0x{data[4]:02X}" if len(data) > 4 else ms
+    except ConnectionRefusedError:
+        return "DOWN", "port unreachable (ICMP)"
+    except socket.timeout:
+        return "DOWN", "no reply"
+    except OSError as e:
+        return "DOWN", e.strerror or str(e)
+    finally:
+        s.close()
+
+
+def parse_target(s):
+    """'host:port' -> (host, port). Host can be a name or an IPv4 address."""
+    host, sep, port = s.rpartition(":")
+    if not sep or not host:
+        raise argparse.ArgumentTypeError(f"'{s}' must be host:port, e.g. eumedium2.rustafied.com:28018")
+    try:
+        port = int(port)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid port '{port}' in '{s}'")
+    if not 1 <= port <= 65535:
+        raise argparse.ArgumentTypeError(f"port {port} out of range (1-65535)")
+    return host, port
+
+
+def now():
+    return datetime.now().strftime("%H:%M:%S.%f")[:-3]
+
+
+def main():
+    p = argparse.ArgumentParser(description="Watch a game server query port (A2S).")
+    p.add_argument("target", type=parse_target, metavar="host:port",
+                   help="server query address, e.g. eumedium2.rustafied.com:28018")
+    p.add_argument("-v", "--verbose", action="store_true", help="print every check")
+    a = p.parse_args()
+    a.host, a.port = a.target
+
+    try:
+        host = socket.gethostbyname(a.host)  # IP stays as-is; name resolved once, not every 250 ms
+    except socket.gaierror as e:
+        p.error(f"cannot resolve '{a.host}': {e.strerror or e}")
+
+    print(f"{now()}  watching {a.host} ({host}):{a.port} [a2s] "
+          f"every {INTERVAL * 1000:.0f} ms, timeout {TIMEOUT * 1000:.0f} ms")
+
+    last, since, n = None, time.monotonic(), 0
+    nxt = time.monotonic()
+    try:
+        while True:
+            state, info = check_a2s(host, a.port, TIMEOUT)
+            n += 1
+            t = time.monotonic()
+            if state != last:
+                held = f" (was {last} for {t - since:.1f}s)" if last else ""
+                print(f"{now()}  >>> {state:6} {info}{held}", flush=True)
+                if state == "UP":
+                    print("\a", end="", flush=True)  # terminal bell when it comes up
+                last, since = state, t
+            elif a.verbose:
+                print(f"{now()}      {state:6} {info}", flush=True)
+
+            nxt += INTERVAL
+            sleep = nxt - time.monotonic()
+            if sleep > 0:
+                time.sleep(sleep)
+            else:
+                nxt = time.monotonic()  # check took longer than interval: resync
+    except KeyboardInterrupt:
+        print(f"\n{now()}  stopped after {n} checks, last state {last}")
+
+
+if __name__ == "__main__":
+    sys.exit(main())
